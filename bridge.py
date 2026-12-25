@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-# Telegram <-> GitHub relay using issue comments as the message bus.
-# Triggered by issue_comment on issue #1:
-#   comment "OUTBOX <enc(JSON)>" -> decrypt & send Telegram messages via Bot API
-#   then poll Telegram for RUN_SECONDS -> new messages posted as "INBOX <enc(JSON)>" comments
-#   media (document/photo/video/voice/...) downloaded encrypted into files/<update_id>.<ext>.enc
-#   item also carries "kind" (document/photo/.../text/other) and "keys" for unknown kinds.
-# Also mirrors the latest INBOX payload (encrypted) into inbox_latest.txt for easy fetch.
+# Telegram <-> GitHub relay (issue comments as bus, issue body as readable snapshot).
+# - Triggered by issue_comment on issue #1 (also keeps polling RUN_SECONDS after).
+# - "OUTBOX <enc(JSON)>" comment -> decrypt & send Telegram messages.
+# - Telegram messages -> INBOX comment + inbox_latest.txt.
+# - Media downloaded encrypted -> files/<id>.<ext>.enc, then uploaded (still encrypted)
+#   to litterbox.catbox.moe (72h) for easy fetching; URL included in metadata.
+# - Issue #1 BODY is updated to enc(JSON snapshot): {"urls": {id:url}, "items":[...items]}.
 import os, json, time, base64, hashlib, sys, requests
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
@@ -18,6 +18,7 @@ RUN_SECONDS = int(os.environ.get("RUN_SECONDS", "270"))
 
 TG = "https://api.telegram.org/bot" + BOT_TOKEN
 GH = "https://api.github.com"
+LITTER = "https://litterbox.catbox.moe/resources/internals/api.php"
 
 
 def _hdr():
@@ -38,17 +39,24 @@ def post_comment(body):
         print("comment exception", e)
 
 
-post_comment("ALIVE " + str(int(time.time())))
+def set_issue_body(text):
+    try:
+        r = requests.patch(f"{GH}/repos/{REPO}/issues/{ISSUE_NUM}",
+                           headers=_hdr(), json={"body": text}, timeout=20)
+        if r.status_code >= 300:
+            print("patch issue err", r.status_code, r.text[:200])
+    except Exception as e:
+        print("patch issue exception", e)
+
 
 if not BOT_TOKEN or not REPO or not GH_TOKEN:
-    post_comment("DIAG missing env: bot=%s repo=%s gh=%s" % (bool(BOT_TOKEN), bool(REPO), bool(GH_TOKEN)))
     sys.exit(1)
 
 try:
     me = requests.get(f"{TG}/getMe", timeout=20).json()
-    post_comment("DIAG getMe ok=%s user=%s" % (me.get("ok"), (me.get("result") or {}).get("username")))
+    print("getMe ok=%s user=%s" % (me.get("ok"), (me.get("result") or {}).get("username")))
 except Exception as e:
-    post_comment("DIAG getMe exception " + repr(e)[:120])
+    print("getMe exception", repr(e)[:120])
 
 
 def gh_get(path):
@@ -72,30 +80,25 @@ def gh_put(path, data, sha, msg):
     return sha
 
 
-def sync_latest_inbox():
-    """Mirror the latest INBOX comment payload into inbox_latest.txt."""
+def list_repo_dir(path):
+    r = requests.get(f"{GH}/repos/{REPO}/contents/{path}", headers=_hdr(), timeout=30)
+    if r.status_code != 200:
+        return []
     try:
-        r = requests.get(f"{GH}/repos/{REPO}/issues/{ISSUE_NUM}/comments",
-                         headers=_hdr(), params={"per_page": 100}, timeout=30)
-        if r.status_code != 200:
-            print("sync comments err", r.status_code)
-            return
-        latest = None
-        for c in r.json():
-            b = c.get("body") or ""
-            if b.startswith("INBOX "):
-                latest = b[6:].strip()
-        if not latest:
-            return
-        raw, sha = gh_get("inbox_latest.txt")
-        if raw is not None and raw.decode("utf-8", "ignore").strip() == latest:
-            return
-        gh_put("inbox_latest.txt", latest.encode("utf-8"), sha, "inbox_latest")
-    except Exception as e:
-        print("sync_latest_inbox err", e)
+        return r.json() or []
+    except Exception:
+        return []
 
 
-sync_latest_inbox()
+def get_issue_comments():
+    r = requests.get(f"{GH}/repos/{REPO}/issues/{ISSUE_NUM}/comments",
+                     headers=_hdr(), params={"per_page": 100}, timeout=30)
+    if r.status_code != 200:
+        return []
+    try:
+        return r.json()
+    except Exception:
+        return []
 
 
 def _stream(key, n):
@@ -156,8 +159,24 @@ def load_json(path, default):
         return json.loads(json.dumps(default)), sha
 
 
-def fetch_tg_file(file_id, dest_path, max_bytes=20 * 1024 * 1024):
-    """Download a Telegram file and store it encrypted in the repo. Returns path or None."""
+def litterbox_upload(data, fname):
+    try:
+        r = requests.post(LITTER,
+                          data={"reqtype": "fileupload", "time": "72h"},
+                          files={"fileToUpload": (fname, data)},
+                          timeout=120)
+        t = (r.text or "").strip()
+        if r.status_code == 200 and t.startswith("http"):
+            return t
+        print("litterbox bad resp", r.status_code, t[:100])
+    except Exception as e:
+        print("litterbox err", e)
+    return None
+
+
+def fetch_tg_file(file_id, dest_path, fname, max_bytes=20 * 1024 * 1024):
+    """Download a Telegram file, store encrypted in repo, upload encrypted copy to litterbox.
+    Returns dict(path, url) or None."""
     try:
         g = requests.get(f"{TG}/getFile", params={"file_id": file_id}, timeout=30).json()
         if not g.get("ok"):
@@ -177,14 +196,77 @@ def fetch_tg_file(file_id, dest_path, max_bytes=20 * 1024 * 1024):
             return None
         packed = encb(data)
         gh_put(dest_path, packed, None, f"file {dest_path}")
-        return dest_path
+        lb = litterbox_upload(packed, os.path.basename(dest_path))
+        return {"path": dest_path, "url": lb}
     except Exception as e:
         print("fetch_tg_file exception", e)
         return None
 
 
+def build_snapshot():
+    """Upload all files/*.enc to litterbox (if possible) and assemble a snapshot dict."""
+    urls = {}
+    files = list_repo_dir("files")
+    for f in files:
+        name = f.get("name") or ""
+        if not name.endswith(".enc"):
+            continue
+        if name.endswith(".bin.enc"):
+            key = name[:-8]
+        else:
+            key = name[:-4]
+        if not key.isdigit():
+            continue
+        if key in urls:
+            continue
+        try:
+            raw, _ = gh_get(f"files/{name}")
+            if raw is None:
+                continue
+            lb = litterbox_upload(raw, name)
+            if lb:
+                urls[key] = lb
+        except Exception as e:
+            print("upload file err", name, e)
+
+    items = {}
+    latest_payload = None
+    for c in get_issue_comments():
+        b = c.get("body") or ""
+        if b.startswith("INBOX "):
+            latest_payload = b[6:].strip()
+            try:
+                payload = json.loads(dec(latest_payload))
+                for it in payload:
+                    items[it["id"]] = it
+            except Exception as e:
+                print("decode inbox comment err", e)
+    if not items:
+        return {"urls": urls, "items": []}
+    out = []
+    for i in sorted(items):
+        it = items[i]
+        u = urls.get(str(i))
+        if u:
+            it.setdefault("file", {})
+            it["file"]["url"] = u
+        out.append(it)
+    return {"urls": urls, "items": out}
+
+
+def update_issue_snapshot():
+    try:
+        snap = build_snapshot()
+        set_issue_body(enc(json.dumps(snap, ensure_ascii=False)))
+        print("issue snapshot updated: items=%d urls=%d" % (len(snap.get("items", [])), len(snap.get("urls", {}))))
+    except Exception as e:
+        print("update_issue_snapshot err", e)
+
+
+update_issue_snapshot()
+
+
 def media_of(msg):
-    """Return (kind, payload, ext) for a media message, else None."""
     if msg.get("document"):
         return "document", msg["document"], ".bin"
     if msg.get("photo"):
@@ -243,13 +325,15 @@ def main():
                 if m:
                     mk, payload_m, ext = m
                     path = f"files/{upd['update_id']}{ext}.enc"
-                    if fetch_tg_file(payload_m["file_id"], path):
-                        fname = payload_m.get("file_name") or (mk + ext)
+                    fname = payload_m.get("file_name") or (mk + ext)
+                    got = fetch_tg_file(payload_m["file_id"], path, fname)
+                    if got:
                         file_meta = {
                             "name": enc(fname),
                             "mime": payload_m.get("mime_type") or "",
                             "size": int(payload_m.get("file_size") or 0),
-                            "path": path,
+                            "path": got["path"],
+                            "url": got["url"],
                         }
                 if not text and not file_meta and not m:
                     text = "[non-text message]"
@@ -275,6 +359,7 @@ def main():
             state["offset"] = offset
             data = json.dumps(state, ensure_ascii=False).encode("utf-8")
             state_sha = gh_put("state.json", data, state_sha, "state offset")
+            update_issue_snapshot()
         time.sleep(1)
 
     print("bridge end, offset=", offset)
