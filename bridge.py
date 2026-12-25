@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-# Telegram <-> GitHub relay for DSH agent (private-repo, on-demand).
-# Triggered by a push; polls Telegram for RUN_SECONDS, stores messages
-# (encrypted, incl. chat id) into inbox.json, sends pending outbox.json replies.
+# Telegram <-> GitHub relay using issue comments as the message bus.
+# Triggered by issue_comment on issue #1:
+#   comment "OUTBOX <enc(JSON)>" -> decrypt & send Telegram messages via Bot API
+#   then poll Telegram for RUN_SECONDS -> new messages posted as "INBOX <enc(JSON)>" comments
 import os, json, time, base64, hashlib, sys, requests
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 ENC_KEY = os.environ.get("ENC_KEY", "").strip()
 REPO = os.environ.get("REPO", "").strip()
 GH_TOKEN = os.environ.get("GH_TOKEN", "").strip()
+ISSUE_NUM = int(os.environ.get("ISSUE_NUM", "1"))
+COMMENT_BODY = os.environ.get("COMMENT_BODY", "")
 RUN_SECONDS = int(os.environ.get("RUN_SECONDS", "270"))
 
 if not BOT_TOKEN or not REPO or not GH_TOKEN:
@@ -45,6 +48,13 @@ def gh_put(path, data, sha, msg):
         return r.json().get("content", {}).get("sha")
     print("gh_put", path, r.status_code, r.text[:200])
     return sha
+
+
+def post_comment(body):
+    r = requests.post(f"{GH}/repos/{REPO}/issues/{ISSUE_NUM}/comments",
+                      headers=gh_headers(), json={"body": body}, timeout=30)
+    if r.status_code >= 300:
+        print("comment err", r.status_code, r.text[:200])
 
 
 def _stream(key, n):
@@ -97,13 +107,23 @@ def load_json(path, default):
 
 
 def main():
+    # 1) outgoing replies from the triggering comment
+    if COMMENT_BODY.startswith("OUTBOX "):
+        try:
+            payload = json.loads(dec(COMMENT_BODY[7:].strip()))
+            for item in payload.get("items", []):
+                chat = int(dec(item["chat"]))
+                text = dec(item["enc"])
+                tg_post("sendMessage", {"chat_id": chat, "text": text})
+                time.sleep(0.3)
+        except Exception as e:
+            print("outbox err", e)
+
+    # 2) poll Telegram
     state, state_sha = load_json("state.json", {"offset": 0})
-    inbox, inbox_sha = load_json("inbox.json", {"messages": []})
     offset = int(state.get("offset", 0))
     deadline = time.time() + RUN_SECONDS
-    dirty_inbox = False
-    dirty_state = False
-    print("bridge start, offset=", offset, "run=", RUN_SECONDS, "s")
+    print("bridge start, offset=", offset, "run=", RUN_SECONDS)
 
     while time.time() < deadline:
         try:
@@ -112,54 +132,28 @@ def main():
             print("tg poll err", e)
             time.sleep(3)
             continue
+        batch = []
         if r.get("ok"):
             for upd in r.get("result", []):
                 offset = int(upd["update_id"]) + 1
                 msg = upd.get("message") or {}
                 chat = (msg.get("chat") or {}).get("id")
-                text = msg.get("text") or msg.get("caption") or ""
                 if chat is None:
                     continue
-                if not text:
-                    text = "[non-text message]"
+                text = msg.get("text") or msg.get("caption") or "[non-text message]"
                 name = (msg.get("from") or {}).get("first_name") or ""
-                inbox.setdefault("messages", []).append({
+                batch.append({
                     "id": upd["update_id"],
                     "chat": enc(str(chat)),
                     "from": enc(name),
                     "enc": enc(text),
                     "ts": int(time.time()),
                 })
-                dirty_inbox = True
-                dirty_state = True
+        if batch:
+            post_comment("INBOX " + enc(json.dumps(batch, ensure_ascii=False)))
             state["offset"] = offset
-
-        if dirty_inbox:
-            data = json.dumps(inbox, ensure_ascii=False).encode("utf-8")
-            inbox_sha = gh_put("inbox.json", data, inbox_sha, f"inbox: {len(inbox['messages'])} msg(s)")
-            dirty_inbox = False
-        if dirty_state:
             data = json.dumps(state, ensure_ascii=False).encode("utf-8")
             state_sha = gh_put("state.json", data, state_sha, "state offset")
-            dirty_state = False
-
-        try:
-            outbox, outbox_sha = load_json("outbox.json", {"replies": []})
-            pending = [x for x in outbox.get("replies", []) if not x.get("sent")]
-            if pending:
-                for item in pending:
-                    try:
-                        sent_text = dec(item.get("enc", ""))
-                        chat_id = int(dec(item.get("chat", "")))
-                        tg_post("sendMessage", {"chat_id": chat_id, "text": sent_text})
-                    except Exception as e:
-                        print("send err", e)
-                    item["sent"] = True
-                data = json.dumps(outbox, ensure_ascii=False).encode("utf-8")
-                gh_put("outbox.json", data, outbox_sha, "outbox sent")
-        except Exception as e:
-            print("outbox err", e)
-
         time.sleep(1)
 
     print("bridge end, offset=", offset)
