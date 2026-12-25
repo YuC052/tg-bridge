@@ -3,10 +3,10 @@
 # - Triggered by issue_comment on issue #1; keeps polling RUN_SECONDS after.
 # - "OUTBOX <enc(JSON)>" comment -> decrypt & send Telegram messages.
 # - Telegram messages -> INBOX comment + inbox_latest.txt.
-# - Media downloaded encrypted -> files/<id>.<ext>.enc, uploaded (encrypted) to literbox
-#   (72h) for easy fetching; URL included in metadata.
-# - Issue #1 TITLE becomes "inbox-relay <url>" where url is a litterbox copy of
-#   enc(JSON snapshot {"urls":{id:url}, "items":[...]}) ; issue body left empty.
+# - Media downloaded encrypted -> files/<id>.<ext>.enc; uploaded (encrypted) to
+#   catbox.moe (permanent) with litterbox fallback; URL included in metadata.
+# - Issue #1 TITLE becomes "inbox-relay <url>" where url points to
+#   enc(JSON snapshot {"urls":{id:url}, "items":[...], "probe":{...}}).
 import os, json, time, base64, hashlib, sys, requests
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
@@ -20,6 +20,7 @@ RUN_SECONDS = int(os.environ.get("RUN_SECONDS", "270"))
 TG = "https://api.telegram.org/bot" + BOT_TOKEN
 GH = "https://api.github.com"
 LITTER = "https://litterbox.catbox.moe/resources/internals/api.php"
+CATBOX = "https://catbox.moe/user/api.php"
 
 
 def _hdr():
@@ -167,6 +168,19 @@ def load_json(path, default):
         return json.loads(json.dumps(default)), sha
 
 
+def catbox_upload(data, fname):
+    try:
+        r = requests.post(CATBOX, data={"reqtype": "fileupload"},
+                          files={"fileToUpload": (fname, data)}, timeout=120)
+        t = (r.text or "").strip()
+        if r.status_code == 200 and t.startswith("http"):
+            return t
+        print("catbox bad resp", r.status_code, t[:100])
+    except Exception as e:
+        print("catbox err", e)
+    return None
+
+
 def litterbox_upload(data, fname):
     try:
         r = requests.post(LITTER,
@@ -180,6 +194,13 @@ def litterbox_upload(data, fname):
     except Exception as e:
         print("litterbox err", e)
     return None
+
+
+def upload_any(data, fname):
+    u = catbox_upload(data, fname)
+    if u:
+        return u
+    return litterbox_upload(data, fname)
 
 
 def fetch_tg_file(file_id, dest_path, fname, max_bytes=20 * 1024 * 1024):
@@ -202,7 +223,7 @@ def fetch_tg_file(file_id, dest_path, fname, max_bytes=20 * 1024 * 1024):
             return None
         packed = encb(data)
         gh_put(dest_path, packed, None, f"file {dest_path}")
-        lb = litterbox_upload(packed, os.path.basename(dest_path))
+        lb = upload_any(packed, os.path.basename(dest_path))
         return {"path": dest_path, "url": lb}
     except Exception as e:
         print("fetch_tg_file exception", e)
@@ -228,7 +249,7 @@ def build_snapshot():
             raw, _ = gh_get(f"files/{name}")
             if raw is None:
                 continue
-            lb = litterbox_upload(raw, name)
+            lb = upload_any(raw, name)
             if lb:
                 urls[key] = lb
         except Exception as e:
@@ -252,16 +273,18 @@ def build_snapshot():
             it.setdefault("file", {})
             it["file"]["url"] = u
         out.append(it)
-    return {"urls": urls, "items": out}
+    probe = {"catbox": catbox_upload(b"probe", "probe.txt"),
+             "litterbox": litterbox_upload(b"probe", "probe.txt")}
+    return {"urls": urls, "items": out, "probe": probe}
 
 
 def update_issue_snapshot():
     try:
         snap = build_snapshot()
         data = enc(json.dumps(snap, ensure_ascii=False)).encode("utf-8")
-        url = litterbox_upload(data, "snap.enc")
+        url = upload_any(data, "snap.enc")
         if url:
-            patch_issue(title="inbox-relay " + url, body="snapshot in title URL (enc)")
+            patch_issue(title="inbox-relay " + url, body="snapshot url in title")
         else:
             patch_issue(body=enc(json.dumps(snap, ensure_ascii=False)))
         print("snapshot: items=%d urls=%d url=%s" % (len(snap.get("items", [])), len(snap.get("urls", {})), url))
