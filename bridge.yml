@@ -1,0 +1,33 @@
+name: tg-bridge
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  push:
+  workflow_dispatch:
+
+concurrency:
+  group: tg-bridge
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  bridge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install requests
+      - name: run bridge
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          ENC_KEY: ${{ secrets.ENC_KEY }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_SECONDS: "270"
+        run: python bridge.py
