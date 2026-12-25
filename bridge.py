@@ -35,12 +35,17 @@ def post_comment(body):
         print("comment exception", e)
 
 
-# alive marker so the operator can see this workflow actually ran
 post_comment("ALIVE " + str(int(time.time())))
 
 if not BOT_TOKEN or not REPO or not GH_TOKEN:
-    print("missing env (BOT_TOKEN/REPO/GH_TOKEN)")
+    post_comment("DIAG missing env: bot=%s repo=%s gh=%s" % (bool(BOT_TOKEN), bool(REPO), bool(GH_TOKEN)))
     sys.exit(1)
+
+try:
+    me = requests.get(f"{TG}/getMe", timeout=20).json()
+    post_comment("DIAG getMe ok=%s user=%s" % (me.get("ok"), (me.get("result") or {}).get("username")))
+except Exception as e:
+    post_comment("DIAG getMe exception " + repr(e)[:120])
 
 
 def gh_get(path):
@@ -114,7 +119,6 @@ def load_json(path, default):
 
 
 def main():
-    # 1) outgoing replies from the triggering comment
     if COMMENT_BODY.startswith("OUTBOX "):
         try:
             payload = json.loads(dec(COMMENT_BODY[7:].strip()))
@@ -126,7 +130,6 @@ def main():
         except Exception as e:
             print("outbox err", e)
 
-    # 2) poll Telegram
     state, state_sha = load_json("state.json", {"offset": 0})
     offset = int(state.get("offset", 0))
     deadline = time.time() + RUN_SECONDS
@@ -139,6 +142,8 @@ def main():
             print("tg poll err", e)
             time.sleep(3)
             continue
+        if not r.get("ok") and offset == int(state.get("offset", 0)):
+            post_comment("DIAG getUpdates err code=%s desc=%s" % (r.get("error_code"), r.get("description")))
         batch = []
         if r.get("ok"):
             for upd in r.get("result", []):
