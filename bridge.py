@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Telegram <-> GitHub relay for DSH agent (private-repo, on-demand).
+# Triggered by a push; polls Telegram for RUN_SECONDS, stores messages
+# (encrypted, incl. chat id) into inbox.json, sends pending outbox.json replies.
 import os, json, time, base64, hashlib, sys, requests
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
@@ -122,8 +125,8 @@ def main():
                 name = (msg.get("from") or {}).get("first_name") or ""
                 inbox.setdefault("messages", []).append({
                     "id": upd["update_id"],
-                    "chat": chat,
-                    "from": name,
+                    "chat": enc(str(chat)),
+                    "from": enc(name),
                     "enc": enc(text),
                     "ts": int(time.time()),
                 })
@@ -147,7 +150,8 @@ def main():
                 for item in pending:
                     try:
                         sent_text = dec(item.get("enc", ""))
-                        tg_post("sendMessage", {"chat_id": item.get("chat"), "text": sent_text})
+                        chat_id = int(dec(item.get("chat", "")))
+                        tg_post("sendMessage", {"chat_id": chat_id, "text": sent_text})
                     except Exception as e:
                         print("send err", e)
                     item["sent"] = True
