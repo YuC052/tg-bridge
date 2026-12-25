@@ -13,15 +13,11 @@ ISSUE_NUM = int(os.environ.get("ISSUE_NUM", "1"))
 COMMENT_BODY = os.environ.get("COMMENT_BODY", "")
 RUN_SECONDS = int(os.environ.get("RUN_SECONDS", "270"))
 
-if not BOT_TOKEN or not REPO or not GH_TOKEN:
-    print("missing env (BOT_TOKEN/REPO/GH_TOKEN)")
-    sys.exit(1)
-
 TG = "https://api.telegram.org/bot" + BOT_TOKEN
 GH = "https://api.github.com"
 
 
-def gh_headers():
+def _hdr():
     return {
         "Authorization": f"Bearer {GH_TOKEN}",
         "Accept": "application/vnd.github+json",
@@ -29,8 +25,26 @@ def gh_headers():
     }
 
 
+def post_comment(body):
+    try:
+        r = requests.post(f"{GH}/repos/{REPO}/issues/{ISSUE_NUM}/comments",
+                          headers=_hdr(), json={"body": body}, timeout=20)
+        if r.status_code >= 300:
+            print("comment err", r.status_code, r.text[:200])
+    except Exception as e:
+        print("comment exception", e)
+
+
+# alive marker so the operator can see this workflow actually ran
+post_comment("ALIVE " + str(int(time.time())))
+
+if not BOT_TOKEN or not REPO or not GH_TOKEN:
+    print("missing env (BOT_TOKEN/REPO/GH_TOKEN)")
+    sys.exit(1)
+
+
 def gh_get(path):
-    r = requests.get(f"{GH}/repos/{REPO}/contents/{path}", headers=gh_headers(), timeout=30)
+    r = requests.get(f"{GH}/repos/{REPO}/contents/{path}", headers=_hdr(), timeout=30)
     if r.status_code == 404:
         return None, None
     r.raise_for_status()
@@ -43,18 +57,11 @@ def gh_put(path, data, sha, msg):
     body = {"message": msg, "content": base64.b64encode(data).decode()}
     if sha:
         body["sha"] = sha
-    r = requests.put(f"{GH}/repos/{REPO}/contents/{path}", headers=gh_headers(), json=body, timeout=30)
+    r = requests.put(f"{GH}/repos/{REPO}/contents/{path}", headers=_hdr(), json=body, timeout=30)
     if r.status_code in (200, 201):
         return r.json().get("content", {}).get("sha")
     print("gh_put", path, r.status_code, r.text[:200])
     return sha
-
-
-def post_comment(body):
-    r = requests.post(f"{GH}/repos/{REPO}/issues/{ISSUE_NUM}/comments",
-                      headers=gh_headers(), json={"body": body}, timeout=30)
-    if r.status_code >= 300:
-        print("comment err", r.status_code, r.text[:200])
 
 
 def _stream(key, n):
