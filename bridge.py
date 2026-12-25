@@ -5,6 +5,7 @@
 #   then poll Telegram for RUN_SECONDS -> new messages posted as "INBOX <enc(JSON)>" comments
 #   documents/photos are downloaded and stored encrypted under files/<msg_id>.enc,
 #   with metadata {name(enc), mime, size, path} included in the INBOX item.
+# Also mirrors the latest INBOX payload (encrypted) into inbox_latest.txt for easy fetch.
 import os, json, time, base64, hashlib, sys, requests
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
@@ -69,6 +70,32 @@ def gh_put(path, data, sha, msg):
         return r.json().get("content", {}).get("sha")
     print("gh_put", path, r.status_code, r.text[:200])
     return sha
+
+
+def sync_latest_inbox():
+    """Mirror the latest INBOX comment payload into inbox_latest.txt."""
+    try:
+        r = requests.get(f"{GH}/repos/{REPO}/issues/{ISSUE_NUM}/comments",
+                         headers=_hdr(), params={"per_page": 100}, timeout=30)
+        if r.status_code != 200:
+            print("sync comments err", r.status_code)
+            return
+        latest = None
+        for c in r.json():
+            b = c.get("body") or ""
+            if b.startswith("INBOX "):
+                latest = b[6:].strip()
+        if not latest:
+            return
+        raw, sha = gh_get("inbox_latest.txt")
+        if raw is not None and raw.decode("utf-8", "ignore").strip() == latest:
+            return
+        gh_put("inbox_latest.txt", latest.encode("utf-8"), sha, "inbox_latest")
+    except Exception as e:
+        print("sync_latest_inbox err", e)
+
+
+sync_latest_inbox()
 
 
 def _stream(key, n):
@@ -225,7 +252,11 @@ def main():
                     item["file"] = file_meta
                 batch.append(item)
         if batch:
-            post_comment("INBOX " + enc(json.dumps(batch, ensure_ascii=False)))
+            payload = enc(json.dumps(batch, ensure_ascii=False))
+            post_comment("INBOX " + payload)
+            # mirror latest payload to file for easy fetch
+            raw, sha = gh_get("inbox_latest.txt")
+            gh_put("inbox_latest.txt", payload.encode("utf-8"), sha, "inbox_latest")
             state["offset"] = offset
             data = json.dumps(state, ensure_ascii=False).encode("utf-8")
             state_sha = gh_put("state.json", data, state_sha, "state offset")
