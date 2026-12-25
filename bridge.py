@@ -3,8 +3,8 @@
 # Triggered by issue_comment on issue #1:
 #   comment "OUTBOX <enc(JSON)>" -> decrypt & send Telegram messages via Bot API
 #   then poll Telegram for RUN_SECONDS -> new messages posted as "INBOX <enc(JSON)>" comments
-#   documents/photos are downloaded and stored encrypted under files/<msg_id>.enc,
-#   with metadata {name(enc), mime, size, path} included in the INBOX item.
+#   media (document/photo/video/voice/...) downloaded encrypted into files/<update_id>.<ext>.enc
+#   item also carries "kind" (document/photo/.../text/other) and "keys" for unknown kinds.
 # Also mirrors the latest INBOX payload (encrypted) into inbox_latest.txt for easy fetch.
 import os, json, time, base64, hashlib, sys, requests
 
@@ -183,6 +183,27 @@ def fetch_tg_file(file_id, dest_path, max_bytes=20 * 1024 * 1024):
         return None
 
 
+def media_of(msg):
+    """Return (kind, payload, ext) for a media message, else None."""
+    if msg.get("document"):
+        return "document", msg["document"], ".bin"
+    if msg.get("photo"):
+        return "photo", msg["photo"][-1], ".jpg"
+    if msg.get("video"):
+        return "video", msg["video"], ".mp4"
+    if msg.get("animation"):
+        return "animation", msg["animation"], ".mp4"
+    if msg.get("audio"):
+        return "audio", msg["audio"], ".mp3"
+    if msg.get("voice"):
+        return "voice", msg["voice"], ".ogg"
+    if msg.get("video_note"):
+        return "video_note", msg["video_note"], ".mp4"
+    if msg.get("sticker"):
+        return "sticker", msg["sticker"], ".webp"
+    return None
+
+
 def main():
     if COMMENT_BODY.startswith("OUTBOX "):
         try:
@@ -216,29 +237,21 @@ def main():
                 if chat is None:
                     continue
                 text = msg.get("text") or msg.get("caption") or ""
-                doc = msg.get("document") or {}
-                photo = msg.get("photo") or []
+                m = media_of(msg)
+                kind = "text" if (text and not m) else ("other" if not m else m[0])
                 file_meta = None
-                if doc.get("file_id"):
-                    path = f"files/{upd['update_id']}.enc"
-                    if fetch_tg_file(doc["file_id"], path):
+                if m:
+                    mk, payload_m, ext = m
+                    path = f"files/{upd['update_id']}{ext}.enc"
+                    if fetch_tg_file(payload_m["file_id"], path):
+                        fname = payload_m.get("file_name") or (mk + ext)
                         file_meta = {
-                            "name": enc(doc.get("file_name") or "document"),
-                            "mime": doc.get("mime_type") or "",
-                            "size": int(doc.get("file_size") or 0),
+                            "name": enc(fname),
+                            "mime": payload_m.get("mime_type") or "",
+                            "size": int(payload_m.get("file_size") or 0),
                             "path": path,
                         }
-                elif photo:
-                    best = photo[-1]
-                    path = f"files/{upd['update_id']}.jpg.enc"
-                    if fetch_tg_file(best["file_id"], path):
-                        file_meta = {
-                            "name": enc("photo.jpg"),
-                            "mime": "image/jpeg",
-                            "size": int(best.get("file_size") or 0),
-                            "path": path,
-                        }
-                if not text and not file_meta:
+                if not text and not file_meta and not m:
                     text = "[non-text message]"
                 name = (msg.get("from") or {}).get("first_name") or ""
                 item = {
@@ -247,14 +260,16 @@ def main():
                     "from": enc(name),
                     "enc": enc(text),
                     "ts": int(time.time()),
+                    "kind": kind,
                 }
                 if file_meta:
                     item["file"] = file_meta
+                if kind == "other":
+                    item["keys"] = sorted(msg.keys())
                 batch.append(item)
         if batch:
             payload = enc(json.dumps(batch, ensure_ascii=False))
             post_comment("INBOX " + payload)
-            # mirror latest payload to file for easy fetch
             raw, sha = gh_get("inbox_latest.txt")
             gh_put("inbox_latest.txt", payload.encode("utf-8"), sha, "inbox_latest")
             state["offset"] = offset
