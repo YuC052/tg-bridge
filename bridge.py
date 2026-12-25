@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-# Telegram <-> GitHub relay (issue comments as bus, issue body as readable snapshot).
-# - Triggered by issue_comment on issue #1 (also keeps polling RUN_SECONDS after).
+# Telegram <-> GitHub relay (issue comments as bus; issue TITLE carries snapshot URL).
+# - Triggered by issue_comment on issue #1; keeps polling RUN_SECONDS after.
 # - "OUTBOX <enc(JSON)>" comment -> decrypt & send Telegram messages.
 # - Telegram messages -> INBOX comment + inbox_latest.txt.
-# - Media downloaded encrypted -> files/<id>.<ext>.enc, then uploaded (still encrypted)
-#   to litterbox.catbox.moe (72h) for easy fetching; URL included in metadata.
-# - Issue #1 BODY is updated to enc(JSON snapshot): {"urls": {id:url}, "items":[...items]}.
+# - Media downloaded encrypted -> files/<id>.<ext>.enc, uploaded (encrypted) to literbox
+#   (72h) for easy fetching; URL included in metadata.
+# - Issue #1 TITLE becomes "inbox-relay <url>" where url is a litterbox copy of
+#   enc(JSON snapshot {"urls":{id:url}, "items":[...]}) ; issue body left empty.
 import os, json, time, base64, hashlib, sys, requests
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
@@ -39,10 +40,17 @@ def post_comment(body):
         print("comment exception", e)
 
 
-def set_issue_body(text):
+def patch_issue(title=None, body=None):
+    payload = {}
+    if title is not None:
+        payload["title"] = title
+    if body is not None:
+        payload["body"] = body
+    if not payload:
+        return
     try:
         r = requests.patch(f"{GH}/repos/{REPO}/issues/{ISSUE_NUM}",
-                           headers=_hdr(), json={"body": text}, timeout=20)
+                           headers=_hdr(), json=payload, timeout=20)
         if r.status_code >= 300:
             print("patch issue err", r.status_code, r.text[:200])
     except Exception as e:
@@ -175,8 +183,6 @@ def litterbox_upload(data, fname):
 
 
 def fetch_tg_file(file_id, dest_path, fname, max_bytes=20 * 1024 * 1024):
-    """Download a Telegram file, store encrypted in repo, upload encrypted copy to litterbox.
-    Returns dict(path, url) or None."""
     try:
         g = requests.get(f"{TG}/getFile", params={"file_id": file_id}, timeout=30).json()
         if not g.get("ok"):
@@ -204,7 +210,6 @@ def fetch_tg_file(file_id, dest_path, fname, max_bytes=20 * 1024 * 1024):
 
 
 def build_snapshot():
-    """Upload all files/*.enc to litterbox (if possible) and assemble a snapshot dict."""
     urls = {}
     files = list_repo_dir("files")
     for f in files:
@@ -230,19 +235,15 @@ def build_snapshot():
             print("upload file err", name, e)
 
     items = {}
-    latest_payload = None
     for c in get_issue_comments():
         b = c.get("body") or ""
         if b.startswith("INBOX "):
-            latest_payload = b[6:].strip()
             try:
-                payload = json.loads(dec(latest_payload))
+                payload = json.loads(dec(b[6:].strip()))
                 for it in payload:
                     items[it["id"]] = it
             except Exception as e:
                 print("decode inbox comment err", e)
-    if not items:
-        return {"urls": urls, "items": []}
     out = []
     for i in sorted(items):
         it = items[i]
@@ -257,8 +258,13 @@ def build_snapshot():
 def update_issue_snapshot():
     try:
         snap = build_snapshot()
-        set_issue_body(enc(json.dumps(snap, ensure_ascii=False)))
-        print("issue snapshot updated: items=%d urls=%d" % (len(snap.get("items", [])), len(snap.get("urls", {}))))
+        data = enc(json.dumps(snap, ensure_ascii=False)).encode("utf-8")
+        url = litterbox_upload(data, "snap.enc")
+        if url:
+            patch_issue(title="inbox-relay " + url, body="snapshot in title URL (enc)")
+        else:
+            patch_issue(body=enc(json.dumps(snap, ensure_ascii=False)))
+        print("snapshot: items=%d urls=%d url=%s" % (len(snap.get("items", [])), len(snap.get("urls", {})), url))
     except Exception as e:
         print("update_issue_snapshot err", e)
 
