@@ -3,6 +3,8 @@
 # Triggered by issue_comment on issue #1:
 #   comment "OUTBOX <enc(JSON)>" -> decrypt & send Telegram messages via Bot API
 #   then poll Telegram for RUN_SECONDS -> new messages posted as "INBOX <enc(JSON)>" comments
+#   documents/photos are downloaded and stored encrypted under files/<msg_id>.enc,
+#   with metadata {name(enc), mime, size, path} included in the INBOX item.
 import os, json, time, base64, hashlib, sys, requests
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
@@ -62,7 +64,7 @@ def gh_put(path, data, sha, msg):
     body = {"message": msg, "content": base64.b64encode(data).decode()}
     if sha:
         body["sha"] = sha
-    r = requests.put(f"{GH}/repos/{REPO}/contents/{path}", headers=_hdr(), json=body, timeout=30)
+    r = requests.put(f"{GH}/repos/{REPO}/contents/{path}", headers=_hdr(), json=body, timeout=60)
     if r.status_code in (200, 201):
         return r.json().get("content", {}).get("sha")
     print("gh_put", path, r.status_code, r.text[:200])
@@ -100,6 +102,15 @@ def dec(s):
     return out.decode("utf-8")
 
 
+def encb(data):
+    if not ENC_KEY:
+        return base64.b64encode(data)
+    key = hashlib.sha256(ENC_KEY.encode()).digest()
+    nonce = os.urandom(12)
+    out = bytes(a ^ b for a, b in zip(data, _stream(key + nonce, len(data))))
+    return nonce + out
+
+
 def tg_get(method, params):
     return requests.get(f"{TG}/{method}", params=params, timeout=30).json()
 
@@ -116,6 +127,33 @@ def load_json(path, default):
         return json.loads(raw.decode("utf-8")), sha
     except Exception:
         return json.loads(json.dumps(default)), sha
+
+
+def fetch_tg_file(file_id, dest_path, max_bytes=20 * 1024 * 1024):
+    """Download a Telegram file and store it encrypted in the repo. Returns path or None."""
+    try:
+        g = requests.get(f"{TG}/getFile", params={"file_id": file_id}, timeout=30).json()
+        if not g.get("ok"):
+            print("getFile err", g.get("description"))
+            return None
+        file_path = (g.get("result") or {}).get("file_path")
+        if not file_path:
+            return None
+        url = f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}"
+        r = requests.get(url, timeout=120)
+        if r.status_code != 200:
+            print("file download err", r.status_code)
+            return None
+        data = r.content
+        if len(data) > max_bytes:
+            print("file too big", len(data))
+            return None
+        packed = encb(data)
+        gh_put(dest_path, packed, None, f"file {dest_path}")
+        return dest_path
+    except Exception as e:
+        print("fetch_tg_file exception", e)
+        return None
 
 
 def main():
@@ -142,8 +180,6 @@ def main():
             print("tg poll err", e)
             time.sleep(3)
             continue
-        if not r.get("ok") and offset == int(state.get("offset", 0)):
-            post_comment("DIAG getUpdates err code=%s desc=%s" % (r.get("error_code"), r.get("description")))
         batch = []
         if r.get("ok"):
             for upd in r.get("result", []):
@@ -152,15 +188,42 @@ def main():
                 chat = (msg.get("chat") or {}).get("id")
                 if chat is None:
                     continue
-                text = msg.get("text") or msg.get("caption") or "[non-text message]"
+                text = msg.get("text") or msg.get("caption") or ""
+                doc = msg.get("document") or {}
+                photo = msg.get("photo") or []
+                file_meta = None
+                if doc.get("file_id"):
+                    path = f"files/{upd['update_id']}.enc"
+                    if fetch_tg_file(doc["file_id"], path):
+                        file_meta = {
+                            "name": enc(doc.get("file_name") or "document"),
+                            "mime": doc.get("mime_type") or "",
+                            "size": int(doc.get("file_size") or 0),
+                            "path": path,
+                        }
+                elif photo:
+                    best = photo[-1]
+                    path = f"files/{upd['update_id']}.jpg.enc"
+                    if fetch_tg_file(best["file_id"], path):
+                        file_meta = {
+                            "name": enc("photo.jpg"),
+                            "mime": "image/jpeg",
+                            "size": int(best.get("file_size") or 0),
+                            "path": path,
+                        }
+                if not text and not file_meta:
+                    text = "[non-text message]"
                 name = (msg.get("from") or {}).get("first_name") or ""
-                batch.append({
+                item = {
                     "id": upd["update_id"],
                     "chat": enc(str(chat)),
                     "from": enc(name),
                     "enc": enc(text),
                     "ts": int(time.time()),
-                })
+                }
+                if file_meta:
+                    item["file"] = file_meta
+                batch.append(item)
         if batch:
             post_comment("INBOX " + enc(json.dumps(batch, ensure_ascii=False)))
             state["offset"] = offset
